@@ -1,43 +1,53 @@
-# CUDA stencil — compact shared-memory implementation
+# CUDA stencil image-processing project
 
-Two shared-memory kernels now live in **one file** (`src/shared_stencil.cu`).
-The compiled CUDA program handles timing, correctness checks, and CSV output,
-so no separate benchmarking script is needed.
+This is the full project, combining the original source/data files with the latest
+shared-memory implementation and an independent GPU test. The original basic
+kernel and Python image-conversion utilities are unchanged.
 
-## Files to add or replace
+## Code layout
 
-- `src/main.cu` — image I/O, kernel selection, CUDA-event timing, CPU check, CSV
-- `src/shared_stencil.cu` — textbook shared tile (type 2) and halo tile (type 3)
-- `src/stencils.cuh` — kernel declarations and tile sizes
-- `Makefile` — build, correctness test, and all-image benchmark
-- `README.md` — instructions
+- `src/basic_stencil.cu`: original five-point GPU stencil, using global memory.
+- `src/shared_stencil.cu`: **your portion**: type 2 (16x16 input/14x14 output)
+  and type 3 (16x16 output with an 18x18 shared-memory halo).
+- `tests/test_shared.cu`: **your portion**: tests basic, shared, and halo kernels
+  on multiple sizes; prints correctness checks and CUDA event timings.
+- `src/register_stencil.cu`: prior type 4 register-kernel example, separate from
+  your shared-memory work.
+- `src/main.cu`, `src/stencils.cuh`: integration and kernel declarations.
+- `src/image_to_text.py`, `src/text_to_image.py`: original image utilities.
+- `data/`: original grayscale images and pixel-value text inputs.
+- `result/basic_stencil/`: sample output from original upload, not new results.
+- `Makefile`: CUDA compilation and test commands.
 
-**Keep** the original `src/basic_stencil.cu` (type 1) and `data/` directory.
-**Remove** obsolete `src/shared_halo_stencil.cu`, `tools/benchmark.sh`, and
-`tools/benchmark.py`, if they exist. They are no longer used.
+## Build on Linux with an NVIDIA CUDA toolkit
 
-## Build and test on PSU Linux lab
+Verify the available CUDA compiler and architecture with `nvcc --version`
+and `nvidia-smi`. For an RTX A2000 (`sm_86`), from this project root:
 
-```bash
-nvidia-smi
-nvcc --version
-make ARCH=sm_86
-make test
-make benchmark REPEATS=100
-```
+    make ARCH=sm_86
+    make shared-test ARCH=sm_86
+    make test ARCH=sm_86
+    make benchmark ARCH=sm_86 REPEATS=100
 
-Or run one image directly:
+`make shared-test` only compiles/runs the basic kernel and both shared kernels,
+without compiling the register kernel or altering the team's main executable.
 
-```bash
-./stencil 512 data/words.txt 0 100     # all 3 kernels + CSV
-./stencil 512 data/words.txt 3 100     # halo kernel only
-```
+Manual use:
 
-`make benchmark` tests all three provided 512x512 images. Results go to
-`result/benchmark.csv`; filtered images go into `result/<kernel>/`.
-A 16x16 CUDA thread block is used for every kernel. Type 2 produces a 14x14
-output tile; type 3 produces a 16x16 output tile using extra halo loads.
+    ./stencil 512 data/words.txt 2 100    # shared input tile
+    ./stencil 512 data/words.txt 3 100    # shared tile + halo
+    ./stencil 512 data/words.txt 0 100    # all four kernels
 
-`ARCH=sm_86` supports RTX 3060 / RTX A2000. Confirm the actual GPU with
-`nvidia-smi`; change `ARCH` if the lab GPU has a different compute capability.
-Timing excludes disk I/O and CPU/GPU transfers. GPU testing is required.
+`make benchmark` writes `result/benchmark.csv`. CUDA GPU timings cannot be
+verified outside a CUDA-enabled system; no speedup is claimed in advance.
+
+## How shared-memory kernels work
+
+1. Each thread loads a pixel into a shared tile.
+2. `__syncthreads()` waits for block-wide loading to finish.
+3. Output threads average center, left, right, top, and bottom values.
+4. Type 2 uses the tile border as halo; type 3 explicitly loads four halo sides.
+5. Image border output remains zero, matching the original basic kernel.
+
+The `tests/test_shared.cu` test uses synthetic images, so it requires no data file.
+The original sample images are kept for a full-project benchmark.
