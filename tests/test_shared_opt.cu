@@ -9,6 +9,8 @@
 // Only the new experimental kernels are declared here.
 __global__ void shared_opt_32x8(float *in, float *out, int N);
 __global__ void shared_opt_32x16(float *in, float *out, int N);
+__global__ void shared_cached_32x8(float *in, float *out, int N);
+__global__ void shared_coarse_32x8(float *in, float *out, int N);
 
 #define CHECK(call) do {                                            \
     cudaError_t err = (call);                                        \
@@ -18,24 +20,28 @@ __global__ void shared_opt_32x16(float *in, float *out, int N);
     }                                                                \
 } while (0)
 
-// 1 = basic, 2 = current shared halo, 3/4 = new tile sizes.
+// 1 = basic; 2-6 = shared-memory variants.
 void launch(int type, float *in, float *out, int N)
 {
     dim3 block(16, 16);
-    if (type == 1) {
+    if (type == 1 || type == 2) {
         dim3 grid((N + 15) / 16, (N + 15) / 16);
-        parallel_stencil_kernel<<<grid, block>>>(in, out, N);
-    } else if (type == 2) {
-        dim3 grid((N + 15) / 16, (N + 15) / 16);
-        shared_halo_stencil_kernel<<<grid, block>>>(in, out, N);
+        if (type == 1)
+            parallel_stencil_kernel<<<grid, block>>>(in, out, N);
+        else
+            shared_halo_stencil_kernel<<<grid, block>>>(in, out, N);
     } else {
-        int height = (type == 3) ? 8 : 16;
-        block = dim3(32, height);
+        int height = (type == 4) ? 16 : 8;
+        block = dim3(32, type == 6 ? 4 : height);
         dim3 grid((N + 31) / 32, (N + height - 1) / height);
         if (type == 3)
             shared_opt_32x8<<<grid, block>>>(in, out, N);
-        else
+        else if (type == 4)
             shared_opt_32x16<<<grid, block>>>(in, out, N);
+        else if (type == 5)
+            shared_cached_32x8<<<grid, block>>>(in, out, N);
+        else
+            shared_coarse_32x8<<<grid, block>>>(in, out, N);
     }
 }
 
@@ -92,10 +98,10 @@ bool test_size(int N, int repeats, FILE *csv)
     CHECK(cudaMalloc((void **)&d_out, bytes));
     CHECK(cudaMemcpy(d_in, input.data(), bytes, cudaMemcpyHostToDevice));
 
-    const char *names[] = {"", "Basic", "SharedHalo16", "Shared32x8", "Shared32x16"};
+    const char *names[] = {"", "Basic", "SharedHalo16", "Shared32x8", "Shared32x16", "Cached32x8", "Coarse32x8"};
     float basic_ms = 0.0f;
     bool passed = true;
-    for (int type = 1; type <= 4; ++type) {
+    for (int type = 1; type <= 6; ++type) {
         float ms = time_kernel(type, d_in, d_out, N, repeats);
         CHECK(cudaMemcpy(output.data(), d_out, bytes, cudaMemcpyDeviceToHost));
         bool correct = true;
@@ -117,7 +123,7 @@ bool test_size(int N, int repeats, FILE *csv)
         passed &= correct;
         if (!correct) break;
     }
-    if (passed && N < 512) printf("N=%d: PASS (all four kernels)\n", N);
+    if (passed && N < 512) printf("N=%d: PASS (all six kernels)\n", N);
     CHECK(cudaFree(d_in));
     CHECK(cudaFree(d_out));
     return passed;
@@ -131,12 +137,12 @@ int main(int argc, char **argv)
         return 1;
     }
     mkdir("result", 0755);
-    FILE *csv = fopen("result/shared_opt_benchmark.csv", "w");
-    if (!csv) { perror("result/shared_opt_benchmark.csv"); return 1; }
+    FILE *csv = fopen("result/shared_opt2_benchmark.csv", "w");
+    if (!csv) { perror("result/shared_opt2_benchmark.csv"); return 1; }
     fprintf(csv, "size,kernel,median_ms,speedup_vs_basic,correct\n");
 
     // Small sizes check border cases; large sizes measure performance.
-    const int sizes[] = {3, 16, 17, 31, 32, 33, 512, 1024, 2048};
+    const int sizes[] = {3, 7, 8, 9, 16, 17, 31, 32, 33, 127, 512, 1024, 2048};
     bool ok = true;
     for (int N : sizes)
         if (!test_size(N, N < 512 ? 5 : repeats, csv)) {
