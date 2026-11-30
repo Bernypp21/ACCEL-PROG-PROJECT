@@ -1,0 +1,16 @@
+# Shared-memory experiments only; team's main Makefile stays unchanged.
+NVCC ?= nvcc
+ARCH ?= sm_86
+REPEATS ?= 500
+OPT_SRC = src/basic_stencil.cu src/shared_stencil.cu src/shared_opt.cu tests/test_shared_opt.cu
+
+test_shared_opt: $(OPT_SRC) src/stencils.cuh
+	$(NVCC) -O2 -std=c++17 -arch=$(ARCH) -Isrc $(OPT_SRC) -o $@
+
+shared-opt-test: test_shared_opt
+	./test_shared_opt $(REPEATS)
+
+shared-opt-clean:
+	rm -f test_shared_opt
+
+.PHONY: shared-opt-test shared-opt-clean

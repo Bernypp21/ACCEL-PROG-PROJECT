@@ -1,0 +1,15 @@
+# CUDA executables
+
+/stencil
+/test_shared
+/test_shared_opt
+
+# Generated results
+/result/benchmark.csv
+/result/shared_opt_benchmark.csv
+/result/register_stencil/
+/result/shared_stencil/
+/result/shared_halo_stencil/
+
+# Downloaded ZIP files
+*.zip
