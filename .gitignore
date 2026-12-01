@@ -13,3 +13,4 @@
 
 # Downloaded ZIP files
 *.zip
+__pycache__
