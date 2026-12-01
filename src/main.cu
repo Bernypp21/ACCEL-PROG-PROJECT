@@ -62,6 +62,33 @@ bool verify(const std::vector<float> &in, const std::vector<float> &out, int N)
     return true;
 }
 
+// Check each pixel against the CPU 3x3 box blur calculation.
+bool verify_blur(const std::vector<unsigned char> &in,
+                 const std::vector<unsigned char> &out, int w, int h)
+{
+    for (int row = 0; row < h; ++row)
+        for (int col = 0; col < w; ++col) {
+            int pixVal = 0;
+            int pixels = 0;
+            for (int blurRow = -BLUR_SIZE; blurRow < BLUR_SIZE + 1; ++blurRow)
+                for (int blurCol = -BLUR_SIZE; blurCol < BLUR_SIZE + 1; ++blurCol) {
+                    int curRow = row + blurRow;
+                    int curCol = col + blurCol;
+                    if (curRow >= 0 && curRow < h && curCol >= 0 && curCol < w) {
+                        pixVal += in[curRow * w + curCol];
+                        ++pixels;
+                    }
+                }
+            unsigned char expected = (unsigned char)((float)pixVal / pixels);
+            if (out[row * w + col] != expected) {
+                printf("Blur mismatch at row %d, col %d (got %u, expected %u)\n",
+                       row, col, out[row * w + col], expected);
+                return false;
+            }
+        }
+    return true;
+}
+
 bool save_image(const char *folder, const std::vector<float> &out, int N)
 {
     mkdir("result", 0755);
@@ -79,32 +106,35 @@ bool save_image(const char *folder, const std::vector<float> &out, int N)
 }
 
 // Select which CUDA kernel to run.
-void launch(int type, dim3 grid, dim3 block, float *in, float *out, int N)
+void launch(int type, dim3 grid, dim3 block, float *in, float *out,
+            unsigned char *blur_in, unsigned char *blur_out, int N)
 {
     if (type == 1) parallel_stencil_kernel<<<grid, block>>>(in, out, N);
     else if (type == 2) shared_stencil_kernel<<<grid, block>>>(in, out, N);
     else if (type == 3) shared_halo_stencil_kernel<<<grid, block>>>(in, out, N);
     else if (type == 4) register_stencil_kernel<<<grid, block>>>(in, out, N);
+    else if (type == 5) blurKernel<<<grid, block>>>(blur_in, blur_out, N, N);
 }
 
 int main(int argc, char **argv)
 {
     if (argc < 4 || argc > 5) {
         fprintf(stderr, "Usage: %s N image.txt type [repeats]\n"
-                        "Types: 0=all, 1=basic, 2=shared, 3=shared halo, 4=register\n", argv[0]);
+                        "Types: 0=all, 1=basic, 2=shared, 3=shared halo, 4=register, 5=blur\n", argv[0]);
         return 1;
     }
 
     int N = atoi(argv[1]), type = atoi(argv[3]);
     int repeats = argc == 5 ? atoi(argv[4]) : 100;
-    if (N < 3 || type < 0 || type > 4 || repeats < 1) {
-        fprintf(stderr, "Expected N>=3, type=0..4, repeats>=1.\n");
+    if (N < 3 || type < 0 || type > 5 || repeats < 1) {
+        fprintf(stderr, "Expected N>=3, type=0..5, repeats>=1.\n");
         return 1;
     }
 
-    const char *names[] = {"", "Basic", "Shared", "SharedHalo", "Register"};
+    const char *names[] = {"", "Basic", "Shared", "SharedHalo", "Register", "Blur"};
     const char *folders[] = {"", "result/basic_stencil", "result/shared_stencil",
-                             "result/shared_halo_stencil", "result/register_stencil"};
+                             "result/shared_halo_stencil", "result/register_stencil",
+                             "result/blur_kernel"};
     size_t count = (size_t)N * N;
     size_t bytes = count * sizeof(float);
     std::vector<float> input(count), output(count), basic_output(count);
@@ -132,9 +162,31 @@ int main(int argc, char **argv)
     CUDA_CHECK(cudaMalloc((void **)&d_out, bytes));
     CUDA_CHECK(cudaMemcpy(d_in, input.data(), bytes, cudaMemcpyHostToDevice));
 
+    std::vector<unsigned char> blur_in, blur_out;
+    unsigned char *d_blur_in = nullptr, *d_blur_out = nullptr;
+    if (type == 0 || type == 5) {
+        blur_in.resize(count);
+        blur_out.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            float v = std::round(input[i]);
+            v = std::min(255.0f, std::max(0.0f, v));
+            blur_in[i] = (unsigned char)v;
+        }
+        CUDA_CHECK(cudaMalloc((void **)&d_blur_in, count * sizeof(unsigned char)));
+        CUDA_CHECK(cudaMalloc((void **)&d_blur_out, count * sizeof(unsigned char)));
+        CUDA_CHECK(cudaMemcpy(d_blur_in, blur_in.data(),
+                              count * sizeof(unsigned char), cudaMemcpyHostToDevice));
+    }
+
+    // Run Blur (5) first when testing all kernels so it serves as the baseline.
+    std::vector<int> run_types = (type == 0)
+        ? std::vector<int>{5, 1, 2, 3, 4}
+        : std::vector<int>{type};
+
     float basic_ms = 0.0f;
+    float blur_ms = 0.0f;
     bool ok = true;
-    for (int t = type == 0 ? 1 : type; t <= (type == 0 ? 4 : type); ++t) {
+    for (int t : run_types) {
         // Type 2 writes 14x14 pixels; type 4 writes two rows per thread.
         int step = t == 2 ? OUT_TILE_DIM : IN_TILE_DIM;
         dim3 block(IN_TILE_DIM, IN_TILE_DIM);
@@ -142,11 +194,13 @@ int main(int argc, char **argv)
                             : (N + step - 1) / step;
         dim3 grid((N + step - 1) / step, grid_y);
 
-        CUDA_CHECK(cudaMemset(d_out, 0, bytes));
-        launch(t, grid, block, d_in, d_out, N); // Warm up.
+        if (t == 5) CUDA_CHECK(cudaMemset(d_blur_out, 0, count * sizeof(unsigned char)));
+        else CUDA_CHECK(cudaMemset(d_out, 0, bytes));
+        launch(t, grid, block, d_in, d_out, d_blur_in, d_blur_out, N); // Warm up.
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemset(d_out, 0, bytes)); // Keep borders zero.
+        if (t == 5) CUDA_CHECK(cudaMemset(d_blur_out, 0, count * sizeof(unsigned char)));
+        else CUDA_CHECK(cudaMemset(d_out, 0, bytes)); // Keep borders zero.
 
         // Time GPU kernel launches (not memory copies).
         cudaEvent_t start, stop;
@@ -154,7 +208,7 @@ int main(int argc, char **argv)
         CUDA_CHECK(cudaEventCreate(&stop));
         CUDA_CHECK(cudaEventRecord(start));
         for (int i = 0; i < repeats; ++i)
-            launch(t, grid, block, d_in, d_out, N);
+            launch(t, grid, block, d_in, d_out, d_blur_in, d_blur_out, N);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(stop));
         CUDA_CHECK(cudaEventSynchronize(stop));
@@ -164,12 +218,22 @@ int main(int argc, char **argv)
         CUDA_CHECK(cudaEventDestroy(stop));
         float ms = total_ms / repeats;
 
-        CUDA_CHECK(cudaMemcpy(output.data(), d_out, bytes, cudaMemcpyDeviceToHost));
-        bool correct = verify(input, output, N);
+        bool correct = false;
+        if (t == 5) {
+            CUDA_CHECK(cudaMemcpy(blur_out.data(), d_blur_out,
+                                  count * sizeof(unsigned char), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < count; ++i)
+                output[i] = (float)blur_out[i];
+            correct = verify_blur(blur_in, blur_out, N, N);
+            blur_ms = ms;
+        } else {
+            CUDA_CHECK(cudaMemcpy(output.data(), d_out, bytes, cudaMemcpyDeviceToHost));
+            correct = verify(input, output, N);
+        }
 
-        // When testing all kernels, compare against the basic GPU kernel.
+        // When testing all kernels, compare stencil outputs against the basic GPU kernel.
         bool same = true;
-        if (type == 0) {
+        if (type == 0 && t != 5) {
             if (t == 1) {
                 basic_output = output;
                 basic_ms = ms;
@@ -185,10 +249,15 @@ int main(int argc, char **argv)
         bool saved = save_image(folders[t], output, N);
         printf("%-10s Average kernel time: %.6f ms | CPU: %s | Basic: %s\n",
                names[t], ms, correct ? "PASS" : "FAIL",
-               type == 0 ? (same ? "PASS" : "FAIL") : "N/A");
+               (type == 0 && t != 5) ? (same ? "PASS" : "FAIL") : "N/A");
         printf("Speedup(CPU): %.2fx", ms > 0 ? cpu_ms / ms : 0.0);
-        if (type == 0)
-            printf(" | Speedup(Basic GPU): %.2fx", ms > 0 ? basic_ms / ms : 0.0f);
+        if (type == 0) {
+            if (t != 5) {
+                printf(" | Speedup(Blur): %.2fx | Speedup(Basic GPU): %.2fx",
+                       ms > 0 ? blur_ms / ms : 0.0f,
+                       ms > 0 ? basic_ms / ms : 0.0f);
+            }
+        }
         printf("\n\n");
 
         ok &= correct && same && saved;
@@ -202,11 +271,12 @@ int main(int argc, char **argv)
                 fseek(csv, 0, SEEK_END);
                 if (ftell(csv) == 0)
                     fprintf(csv, "image,size,kernel,average_ms,speedup_vs_CPU,"
-                                 "speedup_vs_basic,matches_CPU\n");
-                fprintf(csv, "%s,%d,%s,%.6f,%.3f,%.3f,%s\n",
+                                 "speedup_vs_blur,speedup_vs_basic,matches_CPU\n");
+                fprintf(csv, "%s,%d,%s,%.6f,%.3f,%.3f,%.3f,%s\n",
                         argv[2], N, names[t], ms,
                         ms > 0 ? cpu_ms / ms : 0.0,
-                        ms > 0 ? basic_ms / ms : 0.0f,
+                        ms > 0 ? blur_ms / ms : 0.0f,
+                        (t != 5 && ms > 0) ? basic_ms / ms : 0.0f,
                         correct ? "PASS" : "FAIL");
                 fclose(csv);
             }
@@ -216,5 +286,7 @@ int main(int argc, char **argv)
 
     CUDA_CHECK(cudaFree(d_in));
     CUDA_CHECK(cudaFree(d_out));
+    if (d_blur_in) CUDA_CHECK(cudaFree(d_blur_in));
+    if (d_blur_out) CUDA_CHECK(cudaFree(d_blur_out));
     return ok ? 0 : 1;
 }

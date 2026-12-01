@@ -4,7 +4,7 @@ ARCH ?= sm_86
 REPEATS ?= 100
 N ?= 512
 IMAGES ?= data/words.txt data/bush.txt data/ceiling.txt
-SOURCES = src/main.cu src/basic_stencil.cu src/shared_stencil.cu src/register_stencil.cu
+SOURCES = src/main.cu src/basic_stencil.cu src/shared_stencil.cu src/register_stencil.cu src/blur_kernel.cu
 
 stencil: $(SOURCES) src/stencils.cuh
 	$(NVCC) -O2 -std=c++17 -arch=$(ARCH) $(SOURCES) -o $@
