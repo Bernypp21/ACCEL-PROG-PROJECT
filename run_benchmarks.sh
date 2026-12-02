@@ -49,7 +49,7 @@ for img in "${IMAGES[@]}"; do
     # verifies each kernel, writes result/<kernel>/stencil_output.txt, and appends result/benchmark.csv.
     ./stencil "$width" "$img" 0 "$REPEATS"
 
-    # Archive per-image outputs so plot_images.py can inspect any tested image.
+    # Archive per-image outputs for inspection.
     for dir in "${KERNEL_DIRS[@]}"; do
         if [ -f "result/$dir/stencil_output.txt" ]; then
             cp "result/$dir/stencil_output.txt" "result/$dir/${stem}_output.txt"
@@ -59,6 +59,6 @@ done
 
 echo "All image benchmarks completed. Results saved to result/benchmark.csv."
 echo "Generate plots with:"
-echo "  python3 scripts/plot_images.py"
 echo "  python3 scripts/plot_timing.py"
 echo "  python3 scripts/plot_performance.py"
+echo "  python3 scripts/plot_memory_efficiency.py"

@@ -13,11 +13,14 @@ kernel and Python image-conversion utilities are unchanged.
   on multiple sizes; prints correctness checks and CUDA event timings.
 - `src/register_stencil.cu`: prior type 4 register-kernel example, separate from
   your shared-memory work.
-- `src/blur_kernel.cu`: type 5 3×3 box blur baseline kernel.
+- `src/blur_kernel.cu`: type 5 loop-based baseline kernel, standardized to `float`
+  precision, the 5-point cross (`+`) stencil (`0.2f`), and zeroed 1-pixel borders
+  so all five kernels perform an apples-to-apples comparison.
 - `src/main.cu`, `src/stencils.cuh`: integration and kernel declarations.
 - `src/image_to_text.py`, `src/text_to_image.py`: original image utilities.
-- `scripts/`: Python scripts for plotting image comparisons, timing differences,
-  and kernel performance (`plot_images.py`, `plot_timing.py`, `plot_performance.py`).
+- `scripts/`: Python scripts for plotting execution times across all five kernels,
+  kernel performance, and memory transportation efficiency (`plot_timing.py`,
+  `plot_performance.py`, `plot_memory_efficiency.py`).
 - `figures/`: output directory (at project root, same level as `scripts/`) for generated figures.
 - `run_benchmarks.sh`: bash script that builds and runs all kernels across every `.txt` image in `data/`.
 - `requirements.txt`: Python dependencies for image utilities and result plotting.
@@ -70,22 +73,20 @@ verified outside a CUDA-enabled system; no speedup is claimed in advance.
 3. Run the scripts from the project root; all generated plots are saved in `figures/`:
 
    ```bash
-   # 1. Original image vs. Blur Baseline, Basic, Shared, Shared Halo, and Register Reuse outputs
-   python3 scripts/plot_images.py
-   # Optional: pick a specific input image
-   python3 scripts/plot_images.py --image data/words.txt
-
-   # 2. Execution time and time difference vs. Blur Baseline across test images
+   # 1. Execution time across all five kernels (per-image bars and log-log scaling)
    python3 scripts/plot_timing.py
 
-   # 3. Kernel performance (speedups vs. Blur/Basic/CPU and MPixels/s throughput)
+   # 2. Kernel performance (speedups vs. Blur/Basic/CPU and MPixels/s throughput)
    python3 scripts/plot_performance.py
+
+   # 3. Memory transportation efficiency (effective GB/s and % of peak DRAM bandwidth)
+   python3 scripts/plot_memory_efficiency.py
    ```
 
    Generated figures:
-   - `figures/original_vs_kernels.png`
-   - `figures/kernel_timing_comparison.png`
+   - `figures/kernel_timing_comparison.png` (execution time across all 5 kernels by image and grid size)
    - `figures/kernel_performance.png`
+   - `figures/memory_transportation_efficiency.png` (effective DRAM bandwidth in GB/s and % of peak 288 GB/s bandwidth)
 
 ## How shared-memory kernels work
 

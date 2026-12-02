@@ -12,6 +12,6 @@ __global__ void parallel_stencil_kernel(float *in, float *out, int N, int tileX,
 __global__ void shared_stencil_kernel(float *in, float *out, int N, int tileX, int tileY);
 __global__ void shared_halo_stencil_kernel(float *in, float *out, int N, int tileX, int tileY);
 __global__ void register_stencil_kernel(float *in, float *out, int N, int tileX, int tileY);
-__global__ void blurKernel(unsigned char *in, unsigned char *out, int w, int h);
+__global__ void blurKernel(float *in, float *out, int N);
 
 #endif

@@ -62,33 +62,6 @@ bool verify(const std::vector<float> &in, const std::vector<float> &out, int N)
     return true;
 }
 
-// Check each pixel against the CPU 3x3 box blur calculation.
-bool verify_blur(const std::vector<unsigned char> &in,
-                 const std::vector<unsigned char> &out, int w, int h)
-{
-    for (int row = 0; row < h; ++row)
-        for (int col = 0; col < w; ++col) {
-            int pixVal = 0;
-            int pixels = 0;
-            for (int blurRow = -BLUR_SIZE; blurRow < BLUR_SIZE + 1; ++blurRow)
-                for (int blurCol = -BLUR_SIZE; blurCol < BLUR_SIZE + 1; ++blurCol) {
-                    int curRow = row + blurRow;
-                    int curCol = col + blurCol;
-                    if (curRow >= 0 && curRow < h && curCol >= 0 && curCol < w) {
-                        pixVal += in[curRow * w + curCol];
-                        ++pixels;
-                    }
-                }
-            unsigned char expected = (unsigned char)((float)pixVal / pixels);
-            if (out[row * w + col] != expected) {
-                printf("Blur mismatch at row %d, col %d (got %u, expected %u)\n",
-                       row, col, out[row * w + col], expected);
-                return false;
-            }
-        }
-    return true;
-}
-
 bool save_image(const char *folder, const std::vector<float> &out, int N)
 {
     mkdir("result", 0755);
@@ -108,8 +81,7 @@ bool save_image(const char *folder, const std::vector<float> &out, int N)
 // Select a CUDA kernel. Filipp's tile-size kernels take explicit dimensions.
 // The shared kernels use dynamically allocated shared memory.
 void launch(int type, dim3 grid, dim3 block, float *in, float *out,
-            unsigned char *blur_in, unsigned char *blur_out, int N,
-            int tileX, int tileY)
+            int N, int tileX, int tileY)
 {
     if (type == 1)
         parallel_stencil_kernel<<<grid, block>>>(in, out, N, tileX, tileY);
@@ -122,7 +94,7 @@ void launch(int type, dim3 grid, dim3 block, float *in, float *out,
     else if (type == 4)
         register_stencil_kernel<<<grid, block>>>(in, out, N, tileX, tileY);
     else if (type == 5)
-        blurKernel<<<grid, block>>>(blur_in, blur_out, N, N);
+        blurKernel<<<grid, block>>>(in, out, N);
 }
 
 int main(int argc, char **argv)
@@ -164,7 +136,7 @@ int main(int argc, char **argv)
                              "result/blur_kernel"};
     size_t count = (size_t)N * N;
     size_t bytes = count * sizeof(float);
-    std::vector<float> input(count), output(count), basic_output(count);
+    std::vector<float> input(count), output(count), basic_output(count), blur_output(count);
     if (!load_image(argv[2], input, N)) return 1;
 
     // Run and time the CPU version first.
@@ -189,22 +161,6 @@ int main(int argc, char **argv)
     CUDA_CHECK(cudaMalloc((void **)&d_out, bytes));
     CUDA_CHECK(cudaMemcpy(d_in, input.data(), bytes, cudaMemcpyHostToDevice));
 
-    std::vector<unsigned char> blur_in, blur_out;
-    unsigned char *d_blur_in = nullptr, *d_blur_out = nullptr;
-    if (type == 0 || type == 5) {
-        blur_in.resize(count);
-        blur_out.resize(count);
-        for (size_t i = 0; i < count; ++i) {
-            float v = std::round(input[i]);
-            v = std::min(255.0f, std::max(0.0f, v));
-            blur_in[i] = (unsigned char)v;
-        }
-        CUDA_CHECK(cudaMalloc((void **)&d_blur_in, count * sizeof(unsigned char)));
-        CUDA_CHECK(cudaMalloc((void **)&d_blur_out, count * sizeof(unsigned char)));
-        CUDA_CHECK(cudaMemcpy(d_blur_in, blur_in.data(),
-                              count * sizeof(unsigned char), cudaMemcpyHostToDevice));
-    }
-
     // Run Blur (5) first when testing all kernels so it serves as the baseline.
     std::vector<int> run_types = (type == 0)
         ? std::vector<int>{5, 1, 2, 3, 4}
@@ -223,13 +179,11 @@ int main(int argc, char **argv)
                            : (N + stepY - 1) / stepY;
         dim3 grid((N + stepX - 1) / stepX, gridY);
 
-        if (t == 5) CUDA_CHECK(cudaMemset(d_blur_out, 0, count * sizeof(unsigned char)));
-        else CUDA_CHECK(cudaMemset(d_out, 0, bytes));
-        launch(t, grid, block, d_in, d_out, d_blur_in, d_blur_out, N, tileX, tileY); // Warm up.
+        CUDA_CHECK(cudaMemset(d_out, 0, bytes));
+        launch(t, grid, block, d_in, d_out, N, tileX, tileY); // Warm up.
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
-        if (t == 5) CUDA_CHECK(cudaMemset(d_blur_out, 0, count * sizeof(unsigned char)));
-        else CUDA_CHECK(cudaMemset(d_out, 0, bytes)); // Keep borders zero.
+        CUDA_CHECK(cudaMemset(d_out, 0, bytes)); // Keep borders zero.
 
         // Time GPU kernel launches (not memory copies).
         cudaEvent_t start, stop;
@@ -237,7 +191,7 @@ int main(int argc, char **argv)
         CUDA_CHECK(cudaEventCreate(&stop));
         CUDA_CHECK(cudaEventRecord(start));
         for (int i = 0; i < repeats; ++i)
-            launch(t, grid, block, d_in, d_out, d_blur_in, d_blur_out, N, tileX, tileY);
+            launch(t, grid, block, d_in, d_out, N, tileX, tileY);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(stop));
         CUDA_CHECK(cudaEventSynchronize(stop));
@@ -247,28 +201,28 @@ int main(int argc, char **argv)
         CUDA_CHECK(cudaEventDestroy(stop));
         float ms = total_ms / repeats;
 
-        bool correct = false;
+        CUDA_CHECK(cudaMemcpy(output.data(), d_out, bytes, cudaMemcpyDeviceToHost));
+        bool correct = verify(input, output, N);
         if (t == 5) {
-            CUDA_CHECK(cudaMemcpy(blur_out.data(), d_blur_out,
-                                  count * sizeof(unsigned char), cudaMemcpyDeviceToHost));
-            for (size_t i = 0; i < count; ++i)
-                output[i] = (float)blur_out[i];
-            correct = verify_blur(blur_in, blur_out, N, N);
             blur_ms = ms;
-        } else {
-            CUDA_CHECK(cudaMemcpy(output.data(), d_out, bytes, cudaMemcpyDeviceToHost));
-            correct = verify(input, output, N);
+            blur_output = output;
         }
 
-        // When testing all kernels, compare stencil outputs against the basic GPU kernel.
+        // When testing all kernels, compare stencil outputs against the basic GPU kernel
+        // (and verify Blur matches Basic within 1e-5).
         bool same = true;
         if (type == 0 && t != 5) {
             if (t == 1) {
                 basic_output = output;
                 basic_ms = ms;
+                for (size_t i = 0; i < count; ++i)
+                    if (!(std::fabs(blur_output[i] - basic_output[i]) < 1e-5f)) {
+                        same = false;
+                        break;
+                    }
             } else {
                 for (size_t i = 0; i < count; ++i)
-                    if (!(std::fabs(output[i] - basic_output[i]) <= 0.001f)) {
+                    if (!(std::fabs(output[i] - basic_output[i]) < 1e-5f)) {
                         same = false;
                         break;
                     }
@@ -315,7 +269,5 @@ int main(int argc, char **argv)
 
     CUDA_CHECK(cudaFree(d_in));
     CUDA_CHECK(cudaFree(d_out));
-    if (d_blur_in) CUDA_CHECK(cudaFree(d_blur_in));
-    if (d_blur_out) CUDA_CHECK(cudaFree(d_blur_out));
     return ok ? 0 : 1;
 }
