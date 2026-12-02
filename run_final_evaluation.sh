@@ -34,9 +34,18 @@ mkdir -p "$RUN_DIR"
 } > "$RUN_DIR/environment.txt"
 
 # Run the core correctness suites before collecting timings.
+printf '\n=== Final CUDA stencil evaluation ===\n'
+printf 'GPU target: %s | Independent trials: %s | Kernel repetitions per trial: %s\n' \
+  "$ARCH" "$TRIALS" "$REPEATS"
+printf 'Results folder: %s\n\n' "$RUN_DIR"
+printf '[Setup] Building the CUDA stencil executable...\n'
 make ARCH="$ARCH" stencil
+printf '[Correctness 1/2] Checking CPU reference and main CUDA kernels...\n'
 make ARCH="$ARCH" test > "$RUN_DIR/basic_correctness.log"
+printf '  PASS (full output: %s/basic_correctness.log)\n' "$RUN_DIR"
+printf '[Correctness 2/2] Checking shared-memory tile sizes and boundaries...\n'
 make ARCH="$ARCH" shared-test > "$RUN_DIR/tile_correctness.log"
+printf '  PASS (full output: %s/tile_correctness.log)\n' "$RUN_DIR"
 
 # Real image input, identical hardware/launch procedure for the team comparison.
 SIZES=(512 1024 2048)
@@ -50,19 +59,30 @@ for index in 0 1 2; do
 done
 
 for ((trial=1; trial<=TRIALS; trial++)); do
-    echo "Evaluation trial $trial / $TRIALS"
+    printf '\n=== Evaluation trial %d of %d ===\n' "$trial" "$TRIALS"
+    printf '[Part 1/2] Real-image comparison: Blur (reference), Basic, Shared, SharedHalo, Register\n'
     rm -f result/benchmark.csv
     for index in 0 1 2; do
+        printf '  Image %d/3: %dx%d (%s), %d kernel repetitions\n' \
+          "$((index+1))" "${SIZES[$index]}" "${SIZES[$index]}" \
+          "${IMAGES[$index]}" "$REPEATS"
         ./stencil "${SIZES[$index]}" "${IMAGES[$index]}" 0 "$REPEATS" \
           >> "$RUN_DIR/main_trial_${trial}.log"
     done
     cp result/benchmark.csv "$RUN_DIR/main_trial_${trial}.csv"
+    printf '  Saved real-image timings: %s/main_trial_%d.csv\n' "$RUN_DIR" "$trial"
 
     # Separate shared-memory microbenchmark with its own CPU reference data.
+    printf '[Part 2/2] Shared-memory optimization: 8 kernels; N=512, 513, 1024, 2048\n'
+    printf '  Testing correctness and recording %d-repeat kernel timings...\n' "$REPEATS"
     make -f Makefile.shared-opt ARCH="$ARCH" shared-opt-test \
       REPEATS="$REPEATS" > "$RUN_DIR/opt_trial_${trial}.log"
     cp result/shared_opt_merged_benchmark.csv "$RUN_DIR/opt_trial_${trial}.csv"
+    printf '  Saved optimization timings: %s/opt_trial_%d.csv\n' "$RUN_DIR" "$trial"
+    printf 'Trial %d/%d complete: both benchmark datasets saved.\n' "$trial" "$TRIALS"
 done
+
+printf '\n[Final step] Calculating medians, speedups, and generating report/figures...\n'
 
 # Keep analysis in this same file: no separate Python source is required.
 python3 - "$RUN_DIR" <<'PY_SUMMARY'
