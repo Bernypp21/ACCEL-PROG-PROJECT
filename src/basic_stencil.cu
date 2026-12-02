@@ -8,7 +8,7 @@
 
 // a basic parallel stencil
 __global__
-void parallel_stencil_kernel(float *in, float *out, int N)
+void parallel_stencil_kernel(float *in, float *out, int N, int tileX, int tileY)
 {
     // get the current thread location
     int inCol = blockIdx.x * blockDim.x + threadIdx.x;

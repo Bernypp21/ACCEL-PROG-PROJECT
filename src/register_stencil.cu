@@ -2,7 +2,7 @@
 
 // Type 4: each thread computes two pixels in the same column.
 // The second pixel reuses values already held in registers.
-__global__ void register_stencil_kernel(float *in, float *out, int N)
+__global__ void register_stencil_kernel(float *in, float *out, int N, int tileX, int tileY)
 {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
     int row = 2 * (blockIdx.y * blockDim.y + threadIdx.y) + 1;
