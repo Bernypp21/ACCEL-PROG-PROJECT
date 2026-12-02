@@ -79,12 +79,14 @@ bool save_image(const char *folder, const std::vector<float> &out, int N)
 }
 
 // Select which CUDA kernel to run.
-void launch(int type, dim3 grid, dim3 block, float *in, float *out, int N)
+void launch(int type, dim3 grid, dim3 block, float *in, float *out, int N, int tileX, int tileY)
 {
-    if (type == 1) parallel_stencil_kernel<<<grid, block>>>(in, out, N);
-    else if (type == 2) shared_stencil_kernel<<<grid, block>>>(in, out, N);
-    else if (type == 3) shared_halo_stencil_kernel<<<grid, block>>>(in, out, N);
-    else if (type == 4) register_stencil_kernel<<<grid, block>>>(in, out, N);
+    if (type == 1) parallel_stencil_kernel<<<grid, block>>>(in, out, N, tileX, tileY);
+    else if (type == 2) shared_stencil_kernel<<<grid, block, 
+        tileX * tileY * sizeof(float)>>>(in, out, N, tileX, tileY);
+    else if (type == 3) shared_halo_stencil_kernel<<<grid, block,
+        (tileX + 2) * (tileY + 2) * sizeof(float)>>>(in, out, N, tileX, tileY);
+    else if (type == 4) register_stencil_kernel<<<grid, block>>>(in, out, N, tileX, tileY);
 }
 
 int main(int argc, char **argv)
@@ -105,6 +107,14 @@ int main(int argc, char **argv)
     const char *names[] = {"", "Basic", "Shared", "SharedHalo", "Register"};
     const char *folders[] = {"", "result/basic_stencil", "result/shared_stencil",
                              "result/shared_halo_stencil", "result/register_stencil"};
+    TileConfig configurations[] = {
+        {8, 8},
+        {16, 16},
+        {32, 8},
+        {32, 16},
+        {32, 32}
+    };
+    int num_configs = sizeof(configurations) / sizeof(configurations[0]);
     size_t count = (size_t)N * N;
     size_t bytes = count * sizeof(float);
     std::vector<float> input(count), output(count), basic_output(count);
@@ -134,84 +144,108 @@ int main(int argc, char **argv)
 
     float basic_ms = 0.0f;
     bool ok = true;
-    for (int t = type == 0 ? 1 : type; t <= (type == 0 ? 4 : type); ++t) {
-        // Type 2 writes 14x14 pixels; type 4 writes two rows per thread.
-        int step = t == 2 ? OUT_TILE_DIM : IN_TILE_DIM;
-        dim3 block(IN_TILE_DIM, IN_TILE_DIM);
-        int grid_y = t == 4 ? (N - 2 + 2 * IN_TILE_DIM - 1) / (2 * IN_TILE_DIM)
-                            : (N + step - 1) / step;
-        dim3 grid((N + step - 1) / step, grid_y);
 
-        CUDA_CHECK(cudaMemset(d_out, 0, bytes));
-        launch(t, grid, block, d_in, d_out, N); // Warm up.
-        CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemset(d_out, 0, bytes)); // Keep borders zero.
+    for (int c = 0; c < num_configs; ++c) { // runs each tile configurations
+        int tileX = configurations[c].x;
+        int tileY = configurations[c].y;
 
-        // Time GPU kernel launches (not memory copies).
-        cudaEvent_t start, stop;
-        CUDA_CHECK(cudaEventCreate(&start));
-        CUDA_CHECK(cudaEventCreate(&stop));
-        CUDA_CHECK(cudaEventRecord(start));
-        for (int i = 0; i < repeats; ++i)
-            launch(t, grid, block, d_in, d_out, N);
-        CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(cudaEventRecord(stop));
-        CUDA_CHECK(cudaEventSynchronize(stop));
-        float total_ms;
-        CUDA_CHECK(cudaEventElapsedTime(&total_ms, start, stop));
-        CUDA_CHECK(cudaEventDestroy(start));
-        CUDA_CHECK(cudaEventDestroy(stop));
-        float ms = total_ms / repeats;
+        printf("\n========================================\n");
+        printf("TESTING TILE SIZE: %dx%d\n", tileX, tileY);
+        printf("========================================\n");
 
-        CUDA_CHECK(cudaMemcpy(output.data(), d_out, bytes, cudaMemcpyDeviceToHost));
-        bool correct = verify(input, output, N);
-
-        // When testing all kernels, compare against the basic GPU kernel.
-        bool same = true;
-        if (type == 0) {
-            if (t == 1) {
-                basic_output = output;
-                basic_ms = ms;
-            } else {
-                for (size_t i = 0; i < count; ++i)
-                    if (!(std::fabs(output[i] - basic_output[i]) <= 0.001f)) {
-                        same = false;
-                        break;
-                    }
+        for (int t = type == 0 ? 1 : type; t <= (type == 0 ? 4 : type); ++t) {
+            // Type 2 writes 14x14 pixels; type 4 writes two rows per thread.
+            dim3 block(tileX, tileY);
+            int grid_x, grid_y;
+            if (t == 2)
+            {
+                grid_x = (N - 2 + tileX - 3) / (tileX - 2);
+                grid_y = (N - 2 + tileY - 3) / (tileY - 2);
             }
-        }
-
-        bool saved = save_image(folders[t], output, N);
-        printf("%-10s Average kernel time: %.6f ms | CPU: %s | Basic: %s\n",
-               names[t], ms, correct ? "PASS" : "FAIL",
-               type == 0 ? (same ? "PASS" : "FAIL") : "N/A");
-        printf("Speedup(CPU): %.2fx", ms > 0 ? cpu_ms / ms : 0.0);
-        if (type == 0)
-            printf(" | Speedup(Basic GPU): %.2fx", ms > 0 ? basic_ms / ms : 0.0f);
-        printf("\n\n");
-
-        ok &= correct && same && saved;
-
-        // Add this test to the CSV when benchmarking all kernels.
-        if (type == 0) {
-            mkdir("result", 0755);
-            FILE *csv = fopen("result/benchmark.csv", "a+");
-            if (!csv) { perror("result/benchmark.csv"); ok = false; }
-            else {
-                fseek(csv, 0, SEEK_END);
-                if (ftell(csv) == 0)
-                    fprintf(csv, "image,size,kernel,average_ms,speedup_vs_CPU,"
-                                 "speedup_vs_basic,matches_CPU\n");
-                fprintf(csv, "%s,%d,%s,%.6f,%.3f,%.3f,%s\n",
-                        argv[2], N, names[t], ms,
-                        ms > 0 ? cpu_ms / ms : 0.0,
-                        ms > 0 ? basic_ms / ms : 0.0f,
-                        correct ? "PASS" : "FAIL");
-                fclose(csv);
+            else if (t == 4)
+            {
+                grid_x = (N + tileX - 1) / tileX;
+                grid_y = (N - 2 + 2 * tileY - 1) / (2 * tileY);
             }
+            else 
+            {
+                grid_x = (N + tileX - 1) / tileX;
+                grid_y = (N + tileY - 1) / tileY;
+            }
+            dim3 grid(grid_x, grid_y);
+
+            CUDA_CHECK(cudaMemset(d_out, 0, bytes));
+            launch(t, grid, block, d_in, d_out, N, tileX, tileY); // Warm up.
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaMemset(d_out, 0, bytes)); // Keep borders zero.
+
+            // Time GPU kernel launches (not memory copies).
+            cudaEvent_t start, stop;
+            CUDA_CHECK(cudaEventCreate(&start));
+            CUDA_CHECK(cudaEventCreate(&stop));
+            CUDA_CHECK(cudaEventRecord(start));
+            for (int i = 0; i < repeats; ++i)
+                launch(t, grid, block, d_in, d_out, N, tileX, tileY);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(stop));
+            CUDA_CHECK(cudaEventSynchronize(stop));
+            float total_ms;
+            CUDA_CHECK(cudaEventElapsedTime(&total_ms, start, stop));
+            CUDA_CHECK(cudaEventDestroy(start));
+            CUDA_CHECK(cudaEventDestroy(stop));
+            float ms = total_ms / repeats;
+
+            CUDA_CHECK(cudaMemcpy(output.data(), d_out, bytes, cudaMemcpyDeviceToHost));
+            bool correct = verify(input, output, N);
+
+            // When testing all kernels, compare against the basic GPU kernel.
+            bool same = true;
+            if (type == 0) {
+                if (t == 1) {
+                    basic_output = output;
+                    basic_ms = ms;
+                } else {
+                    for (size_t i = 0; i < count; ++i)
+                        if (!(std::fabs(output[i] - basic_output[i]) <= 0.001f)) {
+                            same = false;
+                            break;
+                        }
+                }
+            }
+
+            bool saved = save_image(folders[t], output, N);
+            printf("%-10s Tile: %2dx%-2d | Average kernel time: %.6f ms | CPU: %s | Basic: %s\n",
+                names[t], tileX, tileY, ms, correct ? "PASS" : "FAIL",
+                type == 0 ? (same ? "PASS" : "FAIL") : "N/A");
+            printf("Speedup(CPU): %.2fx", ms > 0 ? cpu_ms / ms : 0.0);
+            if (type == 0)
+                printf(" | Speedup(Basic GPU): %.2fx", ms > 0 ? basic_ms / ms : 0.0f);
+            printf("\n\n");
+
+            ok &= correct && same && saved;
+
+            // Add this test to the CSV when benchmarking all kernels.
+            if (type == 0) {
+                mkdir("result", 0755);
+                FILE *csv = fopen("result/benchmark.csv", "a+");
+                if (!csv) { perror("result/benchmark.csv"); ok = false; }
+                else {
+                    fseek(csv, 0, SEEK_END);
+                    if (ftell(csv) == 0)
+                        fprintf(csv, "image,size,kernel,tile_x,tile_y,"
+                                    "average_ms,speedup_vs_CPU,speedup_vs_basic,"
+                                    "matches_CPU\n");
+                    fprintf(csv, "%s,%d,%s,%d,%d,%.6f,%.3f,%.3f,%s\n",
+                            argv[2], N, names[t], tileX, tileY, ms,
+                            ms > 0 ? cpu_ms / ms : 0.0,
+                            ms > 0 ? basic_ms / ms : 0.0f,
+                            correct ? "PASS" : "FAIL");
+                    fclose(csv);
+                }
+            }
+            if (!ok) break;
         }
-        if (!ok) break;
     }
 
     CUDA_CHECK(cudaFree(d_in));
