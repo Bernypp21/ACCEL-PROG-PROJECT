@@ -27,8 +27,9 @@ void launch(int type, float *in, float *out, int N)
 {
     if (type <= 2) {
         dim3 block(16, 16), grid((N + 15) / 16, (N + 15) / 16);
-        if (type == 1) parallel_stencil_kernel<<<grid, block>>>(in, out, N);
-        else shared_halo_stencil_kernel<<<grid, block>>>(in, out, N);
+        if (type == 1) parallel_stencil_kernel<<<grid, block>>>(in, out, N, 16, 16);
+        else shared_halo_stencil_kernel<<<grid, block,
+            (16 + 2) * (16 + 2) * sizeof(float)>>>(in, out, N, 16, 16);
         return;
     }
 

@@ -105,29 +105,56 @@ bool save_image(const char *folder, const std::vector<float> &out, int N)
     return true;
 }
 
-// Select which CUDA kernel to run.
+// Select a CUDA kernel. Filipp's tile-size kernels take explicit dimensions.
+// The shared kernels use dynamically allocated shared memory.
 void launch(int type, dim3 grid, dim3 block, float *in, float *out,
-            unsigned char *blur_in, unsigned char *blur_out, int N)
+            unsigned char *blur_in, unsigned char *blur_out, int N,
+            int tileX, int tileY)
 {
-    if (type == 1) parallel_stencil_kernel<<<grid, block>>>(in, out, N);
-    else if (type == 2) shared_stencil_kernel<<<grid, block>>>(in, out, N);
-    else if (type == 3) shared_halo_stencil_kernel<<<grid, block>>>(in, out, N);
-    else if (type == 4) register_stencil_kernel<<<grid, block>>>(in, out, N);
-    else if (type == 5) blurKernel<<<grid, block>>>(blur_in, blur_out, N, N);
+    if (type == 1)
+        parallel_stencil_kernel<<<grid, block>>>(in, out, N, tileX, tileY);
+    else if (type == 2)
+        shared_stencil_kernel<<<grid, block,
+            (size_t)tileX * tileY * sizeof(float)>>>(in, out, N, tileX, tileY);
+    else if (type == 3)
+        shared_halo_stencil_kernel<<<grid, block,
+            (size_t)(tileX + 2) * (tileY + 2) * sizeof(float)>>>(in, out, N, tileX, tileY);
+    else if (type == 4)
+        register_stencil_kernel<<<grid, block>>>(in, out, N, tileX, tileY);
+    else if (type == 5)
+        blurKernel<<<grid, block>>>(blur_in, blur_out, N, N);
 }
 
 int main(int argc, char **argv)
 {
-    if (argc < 4 || argc > 5) {
-        fprintf(stderr, "Usage: %s N image.txt type [repeats]\n"
-                        "Types: 0=all, 1=basic, 2=shared, 3=shared halo, 4=register, 5=blur\n", argv[0]);
+    if (argc != 4 && argc != 5 && argc != 7) {
+        fprintf(stderr, "Usage: %s N image.txt type [repeats [tileX tileY]]\n"
+                        "Types: 0=all, 1=basic, 2=shared, 3=shared halo, 4=register, 5=blur\n"
+                        "Default tile: 16x16. Example: ./stencil 512 data/words.txt 0 10 32 8\n",
+                        argv[0]);
         return 1;
     }
 
     int N = atoi(argv[1]), type = atoi(argv[3]);
-    int repeats = argc == 5 ? atoi(argv[4]) : 100;
-    if (N < 3 || type < 0 || type > 5 || repeats < 1) {
-        fprintf(stderr, "Expected N>=3, type=0..5, repeats>=1.\n");
+    int repeats = argc >= 5 ? atoi(argv[4]) : 100;
+    int tileX = argc == 7 ? atoi(argv[5]) : IN_TILE_DIM;
+    int tileY = argc == 7 ? atoi(argv[6]) : IN_TILE_DIM;
+    if (N < 3 || type < 0 || type > 5 || repeats < 1 ||
+        tileX < 3 || tileY < 3 || (long long)tileX * tileY > 1024) {
+        fprintf(stderr, "Expected N>=3, type=0..5, repeats>=1, "
+                        "tileX,tileY>=3 and tileX*tileY<=1024.\n");
+        return 1;
+    }
+
+    // Check actual GPU block limits as well as the portable 1024-thread bound.
+    cudaDeviceProp device;
+    CUDA_CHECK(cudaGetDeviceProperties(&device, 0));
+    if (tileX > device.maxThreadsDim[0] || tileY > device.maxThreadsDim[1] ||
+        (long long)tileX * tileY > device.maxThreadsPerBlock ||
+        (size_t)(tileX + 2) * (tileY + 2) * sizeof(float) >
+            (size_t)device.sharedMemPerBlock) {
+        fprintf(stderr, "Requested tile %dx%d exceeds GPU block/shared-memory limits.\n",
+                tileX, tileY);
         return 1;
     }
 
@@ -187,16 +214,18 @@ int main(int argc, char **argv)
     float blur_ms = 0.0f;
     bool ok = true;
     for (int t : run_types) {
-        // Type 2 writes 14x14 pixels; type 4 writes two rows per thread.
-        int step = t == 2 ? OUT_TILE_DIM : IN_TILE_DIM;
-        dim3 block(IN_TILE_DIM, IN_TILE_DIM);
-        int grid_y = t == 4 ? (N - 2 + 2 * IN_TILE_DIM - 1) / (2 * IN_TILE_DIM)
-                            : (N + step - 1) / step;
-        dim3 grid((N + step - 1) / step, grid_y);
+        // Type 2 reserves a one-pixel halo on each edge (tileX-2 by tileY-2 output).
+        // Type 4 computes two rows per thread. Other kernels compute one pixel/thread.
+        int stepX = t == 2 ? tileX - 2 : tileX;
+        int stepY = t == 2 ? tileY - 2 : tileY;
+        dim3 block(tileX, tileY);
+        int gridY = t == 4 ? (N - 2 + 2 * tileY - 1) / (2 * tileY)
+                           : (N + stepY - 1) / stepY;
+        dim3 grid((N + stepX - 1) / stepX, gridY);
 
         if (t == 5) CUDA_CHECK(cudaMemset(d_blur_out, 0, count * sizeof(unsigned char)));
         else CUDA_CHECK(cudaMemset(d_out, 0, bytes));
-        launch(t, grid, block, d_in, d_out, d_blur_in, d_blur_out, N); // Warm up.
+        launch(t, grid, block, d_in, d_out, d_blur_in, d_blur_out, N, tileX, tileY); // Warm up.
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
         if (t == 5) CUDA_CHECK(cudaMemset(d_blur_out, 0, count * sizeof(unsigned char)));
@@ -208,7 +237,7 @@ int main(int argc, char **argv)
         CUDA_CHECK(cudaEventCreate(&stop));
         CUDA_CHECK(cudaEventRecord(start));
         for (int i = 0; i < repeats; ++i)
-            launch(t, grid, block, d_in, d_out, d_blur_in, d_blur_out, N);
+            launch(t, grid, block, d_in, d_out, d_blur_in, d_blur_out, N, tileX, tileY);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(stop));
         CUDA_CHECK(cudaEventSynchronize(stop));
